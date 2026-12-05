@@ -71,63 +71,91 @@ export function useSpeech(onSegment: (text: string) => void) {
     if (seg) onSegmentRef.current(seg);
   }, []);
 
-  const openSession = useCallback(() => {
-    const Ctor = getCtor();
-    if (!Ctor || recRef.current) return;
+  /** 古い認識セッションを確実に切り離す（iOSは終了通知が来ないことがあるので待たない） */
+  const detach = useCallback((mode: "stop" | "abort") => {
+    const old = recRef.current;
+    recRef.current = null;
+    if (!old) return;
+    old.onstart = old.onresult = old.onerror = old.onend = null;
+    try {
+      if (mode === "stop") old.stop();
+      else old.abort();
+    } catch {
+      /* すでに止まっている */
+    }
+  }, []);
 
-    const rec = new Ctor();
-    rec.lang = "ja-JP";
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
-    fullRef.current = "";
-    committedRef.current = "";
-    const startedAt = Date.now();
+  const openSession = useCallback(
+    (retry = 0) => {
+      const Ctor = getCtor();
+      if (!Ctor) return;
+      if (recRef.current) detach("abort"); // 残っている古いセッションは捨てて作り直す
 
-    rec.onstart = () => setStatus("listening");
-    rec.onresult = (e) => {
-      let full = "";
-      for (let i = 0; i < e.results.length; i++) full += e.results[i][0].transcript;
-      fullRef.current = full;
-      setTranscript(pending());
-      if (silenceTimer.current) clearTimeout(silenceTimer.current);
-      silenceTimer.current = setTimeout(flush, SILENCE_MS);
-    };
-    rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        wantRef.current = false;
-        // 自動開始の失敗はタップ待ちに戻すだけ（iOSはタップ操作が必要なことがある）
-        setStatus(autoRef.current ? "idle" : "denied");
-      }
-    };
-    rec.onend = () => {
-      recRef.current = null;
-      flush(); // 切れる直前の発話も取りこぼさない
-      if (!wantRef.current || document.visibilityState !== "visible") {
-        setStatus((s) => (s === "denied" ? s : "idle"));
-        return;
-      }
-      // iOS は一定時間で認識が切れるので自動で再開する（短時間に切れ続ける場合は停止）
-      const now = Date.now();
-      if (now - startedAt < 3000) {
-        quickEnds.current = [...quickEnds.current.filter((t) => now - t < 15000), now];
-        if (quickEnds.current.length > MAX_QUICK_RESTARTS) {
+      const rec = new Ctor();
+      rec.lang = "ja-JP";
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      fullRef.current = "";
+      committedRef.current = "";
+      const startedAt = Date.now();
+      const alive = () => recRef.current === rec; // 自分が今のセッションか
+
+      rec.onstart = () => alive() && setStatus("listening");
+      rec.onresult = (e) => {
+        if (!alive()) return;
+        let full = "";
+        for (let i = 0; i < e.results.length; i++) full += e.results[i][0].transcript;
+        fullRef.current = full;
+        setTranscript(pending());
+        if (silenceTimer.current) clearTimeout(silenceTimer.current);
+        silenceTimer.current = setTimeout(flush, SILENCE_MS);
+      };
+      rec.onerror = (e) => {
+        if (!alive()) return;
+        if (e.error === "not-allowed" || e.error === "service-not-allowed") {
           wantRef.current = false;
-          quickEnds.current = [];
-          setStatus("idle");
+          // 自動開始の失敗はタップ待ちに戻すだけ（iOSはタップ操作が必要なことがある）
+          setStatus(autoRef.current ? "idle" : "denied");
+        }
+      };
+      rec.onend = () => {
+        if (!alive()) return;
+        recRef.current = null;
+        flush(); // 切れる直前の発話も取りこぼさない
+        if (!wantRef.current || document.visibilityState !== "visible") {
+          setStatus((s) => (s === "denied" ? s : "idle"));
           return;
         }
-      }
-      restartTimer.current = setTimeout(openSession, RESTART_DELAY_MS);
-    };
+        // iOS は一定時間で認識が切れるので自動で再開する（短時間に切れ続ける場合は停止）
+        const now = Date.now();
+        if (now - startedAt < 3000) {
+          quickEnds.current = [...quickEnds.current.filter((t) => now - t < 15000), now];
+          if (quickEnds.current.length > MAX_QUICK_RESTARTS) {
+            wantRef.current = false;
+            quickEnds.current = [];
+            setStatus("idle");
+            return;
+          }
+        }
+        restartTimer.current = setTimeout(() => openSession(), RESTART_DELAY_MS);
+      };
 
-    recRef.current = rec;
-    try {
-      rec.start();
-    } catch {
-      recRef.current = null;
-    }
-  }, [flush]);
+      recRef.current = rec;
+      try {
+        rec.start();
+      } catch {
+        // 前のセッションがまだ閉じきっていない等。少し待ってやり直す
+        recRef.current = null;
+        if (retry < 3 && wantRef.current) {
+          restartTimer.current = setTimeout(() => openSession(retry + 1), 300);
+        } else {
+          setStatus((s) => (s === "listening" ? "idle" : s));
+        }
+      }
+    },
+    [flush, detach],
+  );
 
   /** 聞き取り開始（連続モード） */
   const start = useCallback(
@@ -135,19 +163,20 @@ export function useSpeech(onSegment: (text: string) => void) {
       autoRef.current = !!opts?.auto;
       wantRef.current = true;
       quickEnds.current = [];
+      if (restartTimer.current) clearTimeout(restartTimer.current);
       openSession();
     },
     [openSession],
   );
 
-  /** 聞き取り終了（話しかけ中の内容は登録する） */
+  /** 聞き取り終了（話しかけ中の内容は登録する）。終了通知を待たずにすぐ止まった状態にする */
   const stop = useCallback(() => {
     wantRef.current = false;
     if (restartTimer.current) clearTimeout(restartTimer.current);
     flush();
-    recRef.current?.stop();
-    if (!recRef.current) setStatus((s) => (s === "listening" ? "idle" : s));
-  }, [flush]);
+    detach("abort"); // 内容は flush 済みなので即座に解放して次のタップに備える
+    setStatus((s) => (s === "listening" ? "idle" : s));
+  }, [flush, detach]);
 
   /** いま話しかけ中の内容だけ捨てる（聞き取りは続ける） */
   const discard = useCallback(() => {
@@ -161,8 +190,9 @@ export function useSpeech(onSegment: (text: string) => void) {
     wantRef.current = false;
     if (restartTimer.current) clearTimeout(restartTimer.current);
     discard();
-    recRef.current?.abort();
-  }, [discard]);
+    detach("abort");
+    setStatus((s) => (s === "listening" ? "idle" : s));
+  }, [discard, detach]);
 
   // アプリが裏に回ったら止め、戻ってきたら（聞き取り中だったなら）再開
   useEffect(() => {
