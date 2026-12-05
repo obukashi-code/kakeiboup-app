@@ -11,15 +11,16 @@ export const CATEGORIES = [
 
 export type Category = (typeof CATEGORIES)[number];
 
-export const CATEGORY_STYLE: Record<Category, { bar: string; chip: string; emoji: string }> = {
-  食費: { bar: "bg-orange-400", chip: "bg-orange-100 text-orange-700", emoji: "🍙" },
-  日用品: { bar: "bg-sky-400", chip: "bg-sky-100 text-sky-700", emoji: "🧻" },
-  "車両・ガソリン費": { bar: "bg-slate-500", chip: "bg-slate-200 text-slate-700", emoji: "⛽" },
-  交際費: { bar: "bg-pink-400", chip: "bg-pink-100 text-pink-700", emoji: "🍻" },
-  "趣味・娯楽": { bar: "bg-violet-400", chip: "bg-violet-100 text-violet-700", emoji: "🎮" },
-  "医療・健康": { bar: "bg-emerald-400", chip: "bg-emerald-100 text-emerald-700", emoji: "💊" },
-  固定費: { bar: "bg-amber-500", chip: "bg-amber-100 text-amber-800", emoji: "🏠" },
-  その他: { bar: "bg-gray-400", chip: "bg-gray-100 text-gray-700", emoji: "📦" },
+// グラフ用の色：カテゴリの並び順に固定で割り当て（色覚多様性チェック済みのパレット）
+export const CATEGORY_STYLE: Record<Category, { color: string; emoji: string }> = {
+  食費: { color: "#257de0", emoji: "🍙" },
+  日用品: { color: "#f47230", emoji: "🧻" },
+  "車両・ガソリン費": { color: "#00b894", emoji: "⛽" },
+  交際費: { color: "#f2a600", emoji: "🍻" },
+  "趣味・娯楽": { color: "#ee7fac", emoji: "🎮" },
+  "医療・健康": { color: "#008a17", emoji: "💊" },
+  固定費: { color: "#6a4ce2", emoji: "🏠" },
+  その他: { color: "#ec4647", emoji: "📦" },
 };
 
 export function isCategory(v: unknown): v is Category {
