@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import EditSheet from "./EditSheet";
 import BulkBar from "./BulkBar";
+import CalendarView from "./CalendarView";
 import { CategoryBreakdown, DailyChart, MonthlyTrend } from "./Charts";
 import { CATEGORY_STYLE } from "@/lib/categories";
 import { downloadCsv, type CsvEncoding } from "@/lib/csv";
@@ -63,6 +64,8 @@ export default function KakeiboApp() {
   const [csvOpen, setCsvOpen] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const historyRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const addedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -196,10 +199,23 @@ export default function KakeiboApp() {
   }
 
   const monthList = useMemo(() => expenses.filter((e) => e.date.startsWith(month)), [expenses, month]);
+  // 月を切り替えたら日付の選択は解除
+  useEffect(() => setSelectedDay(null), [month]);
+  // カレンダーで日付を選んでいればその日だけ、なければ月全体を履歴に表示
+  const visibleList = useMemo(
+    () => (selectedDay ? monthList.filter((e) => e.date === selectedDay) : monthList),
+    [monthList, selectedDay],
+  );
+  const visibleTotal = visibleList.reduce((s, e) => s + e.amount, 0);
+
+  function selectDay(day: string | null) {
+    setSelectedDay(day);
+    if (day) setTimeout(() => historyRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+  }
 
   /* ── 複数選択（まとめて編集・削除） ── */
-  const selectedIds = useMemo(() => monthList.filter((e) => selected.has(e.id)).map((e) => e.id), [monthList, selected]);
-  const allSelected = monthList.length > 0 && selectedIds.length === monthList.length;
+  const selectedIds = useMemo(() => visibleList.filter((e) => selected.has(e.id)).map((e) => e.id), [visibleList, selected]);
+  const allSelected = visibleList.length > 0 && visibleList.every((e) => selected.has(e.id));
 
   function toggleSelect(id: string) {
     setSelected((s) => {
@@ -333,12 +349,33 @@ export default function KakeiboApp() {
           <MonthlyTrend all={expenses} month={month} />
         </section>
 
+        {/* カレンダー：日付をタップするとその日の支出だけを下の履歴に表示 */}
+        {monthList.length > 0 && (
+          <section className="rounded-2xl bg-white p-4 shadow-sm">
+            <h2 className="mb-2 text-sm font-bold text-stone-500">カレンダー（日付をタップして編集）</h2>
+            <CalendarView list={monthList} month={month} today={today} selectedDay={selectedDay} onSelect={selectDay} />
+          </section>
+        )}
+
         {/* 履歴 */}
         {monthList.length > 0 && (
-          <section className="rounded-2xl bg-white shadow-sm">
+          <section ref={historyRef} className="scroll-mt-32 rounded-2xl bg-white shadow-sm">
+            {selectedDay && (
+              <div className="flex items-center justify-between rounded-t-2xl bg-emerald-50 px-4 py-2.5">
+                <span className="text-sm font-bold text-emerald-700">
+                  📅 {formatDay(selectedDay)}の支出 <span className="tabular-nums">{yen(visibleTotal)}</span>
+                </span>
+                <button
+                  onClick={() => setSelectedDay(null)}
+                  className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-stone-600 active:bg-stone-100"
+                >
+                  ✕ 月全体に戻す
+                </button>
+              </div>
+            )}
             <div className="flex items-center justify-between px-4 pb-2 pt-3">
               <h2 className="text-sm font-bold text-stone-500">
-                {selecting ? "タップで選択" : "履歴（タップで編集）"}
+                {selecting ? "タップで選択" : selectedDay ? "タップで編集" : "履歴（タップで編集）"}
               </h2>
               {!selecting && (
                 <button
@@ -350,7 +387,10 @@ export default function KakeiboApp() {
               )}
             </div>
             <ul>
-              {monthList.map((e) => {
+              {visibleList.length === 0 && (
+                <li className="border-t border-stone-100 px-4 py-6 text-center text-sm text-stone-400">この日の支出はありません</li>
+              )}
+              {visibleList.map((e) => {
                 const isSel = selecting && selected.has(e.id);
                 return (
                   <li
@@ -397,7 +437,8 @@ export default function KakeiboApp() {
         <BulkBar
           count={selectedIds.length}
           allSelected={allSelected}
-          onToggleAll={() => setSelected(allSelected ? new Set() : new Set(monthList.map((e) => e.id)))}
+          onToggleAll={() => setSelected(allSelected ? new Set() : new Set(visibleList.map((e) => e.id)))}
+          allLabel={selectedDay ? "この日を全選択" : "この月を全選択"}
           onCategory={(category) => bulkUpdate({ category })}
           onDate={(date) => bulkUpdate({ date })}
           onDelete={bulkDelete}

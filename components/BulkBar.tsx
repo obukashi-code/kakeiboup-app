@@ -7,6 +7,7 @@ import { todayLocal } from "@/lib/storage";
 type Props = {
   count: number;
   allSelected: boolean;
+  allLabel: string;
   onToggleAll: () => void;
   onCategory: (c: Category) => void;
   onDate: (date: string) => void;
@@ -15,7 +16,7 @@ type Props = {
 };
 
 /** 複数選択中に画面下に出る操作バー（カテゴリ変更・日付変更・削除） */
-export default function BulkBar({ count, allSelected, onToggleAll, onCategory, onDate, onDelete, onDone }: Props) {
+export default function BulkBar({ count, allSelected, allLabel, onToggleAll, onCategory, onDate, onDelete, onDone }: Props) {
   const [sheet, setSheet] = useState<"category" | "date" | null>(null);
   const [armDelete, setArmDelete] = useState(false);
   const [date, setDate] = useState(todayLocal());
@@ -43,7 +44,7 @@ export default function BulkBar({ count, allSelected, onToggleAll, onCategory, o
                 onClick={onToggleAll}
                 className="rounded-full bg-stone-100 px-3 py-1.5 text-xs font-semibold text-stone-600 active:bg-stone-200"
               >
-                {allSelected ? "全解除" : "この月を全選択"}
+                {allSelected ? "全解除" : allLabel}
               </button>
               <button
                 onClick={onDone}
