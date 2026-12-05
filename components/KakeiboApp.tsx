@@ -65,6 +65,8 @@ export default function KakeiboApp() {
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [showDiag, setShowDiag] = useState(false);
+  const diagTaps = useRef<number[]>([]);
   const historyRef = useRef<HTMLElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -579,9 +581,29 @@ export default function KakeiboApp() {
                   </button>
                 )}
               </div>
-              <p className="mt-1.5 text-[11px] text-stone-400">
+              {/* 下の説明文を素早く3回タップすると診断ログを表示（不具合調査用） */}
+              <p
+                className="mt-1.5 select-none text-[11px] text-stone-400"
+                onClick={() => {
+                  const now = Date.now();
+                  diagTaps.current = [...diagTaps.current.filter((t) => now - t < 1500), now];
+                  if (diagTaps.current.length >= 3) {
+                    diagTaps.current = [];
+                    setShowDiag((v) => !v);
+                  }
+                }}
+              >
                 {listening ? "少し黙ると1件ずつ登録・マイクをタップで停止" : "話し終わると自動で登録されます"}
               </p>
+              {showDiag && (
+                <div className="mt-2 max-h-40 w-full overflow-y-auto rounded-lg bg-stone-900 p-2 font-mono text-[10px] leading-snug text-green-300">
+                  <div className="mb-1 text-stone-400">
+                    診断ログ（状態: {speech.status}）{" "}
+                    {typeof navigator !== "undefined" && navigator.userAgent.match(/OS [\d_]+/)?.[0]}
+                  </div>
+                  {speech.log.length === 0 ? <div>（まだ記録なし）</div> : speech.log.map((l, i) => <div key={i}>{l}</div>)}
+                </div>
+              )}
             </div>
           )}
         </div>
