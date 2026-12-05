@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import EditSheet from "./EditSheet";
+import BulkBar from "./BulkBar";
 import { CategoryBreakdown, DailyChart, MonthlyTrend } from "./Charts";
 import { CATEGORY_STYLE } from "@/lib/categories";
 import { downloadCsv, type CsvEncoding } from "@/lib/csv";
@@ -60,6 +61,8 @@ export default function KakeiboApp() {
   const [justAdded, setJustAdded] = useState<Expense[]>([]);
   const [editing, setEditing] = useState<Expense | null>(null);
   const [csvOpen, setCsvOpen] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
   const inputRef = useRef<HTMLInputElement>(null);
   const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const addedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -160,8 +163,8 @@ export default function KakeiboApp() {
   const abortRef = useRef(speech.abort);
   abortRef.current = speech.abort;
   useEffect(() => {
-    if (editing || textMode) abortRef.current();
-  }, [editing, textMode]);
+    if (editing || textMode || selecting) abortRef.current();
+  }, [editing, textMode, selecting]);
 
   function onMicTap() {
     setError("");
@@ -193,6 +196,38 @@ export default function KakeiboApp() {
   }
 
   const monthList = useMemo(() => expenses.filter((e) => e.date.startsWith(month)), [expenses, month]);
+
+  /* ── 複数選択（まとめて編集・削除） ── */
+  const selectedIds = useMemo(() => monthList.filter((e) => selected.has(e.id)).map((e) => e.id), [monthList, selected]);
+  const allSelected = monthList.length > 0 && selectedIds.length === monthList.length;
+
+  function toggleSelect(id: string) {
+    setSelected((s) => {
+      const next = new Set(s);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function exitSelecting() {
+    setSelecting(false);
+    setSelected(new Set());
+  }
+
+  function bulkUpdate(patch: Partial<Pick<Expense, "category" | "date">>) {
+    const ids = new Set(selectedIds);
+    mutate((prev) => prev.map((e) => (ids.has(e.id) ? { ...e, ...patch } : e)));
+    setJustAdded((list) => list.map((e) => (ids.has(e.id) ? { ...e, ...patch } : e)));
+    exitSelecting();
+  }
+
+  function bulkDelete() {
+    const ids = new Set(selectedIds);
+    mutate((prev) => prev.filter((e) => !ids.has(e.id)));
+    setJustAdded((list) => list.filter((e) => !ids.has(e.id)));
+    exitSelecting();
+  }
   const total = useMemo(() => monthList.reduce((s, e) => s + e.amount, 0), [monthList]);
   const [y, m] = month.split("-").map(Number);
   const isCurrent = today.startsWith(month);
@@ -260,7 +295,7 @@ export default function KakeiboApp() {
         </div>
       </header>
 
-      <main className={`flex-1 space-y-4 px-4 pt-4 ${justAdded.length ? "pb-80" : "pb-56"}`}>
+      <main className={`flex-1 space-y-4 px-4 pt-4 ${justAdded.length && !selecting ? "pb-80" : "pb-56"}`}>
         {monthList.length === 0 ? (
           <section className="rounded-2xl bg-white px-4 py-10 text-center shadow-sm">
             <div className="mb-2 text-4xl">🎤</div>
@@ -301,34 +336,74 @@ export default function KakeiboApp() {
         {/* 履歴 */}
         {monthList.length > 0 && (
           <section className="rounded-2xl bg-white shadow-sm">
-            <h2 className="px-4 pb-2 pt-4 text-sm font-bold text-stone-500">履歴（タップで編集・🗑で削除）</h2>
+            <div className="flex items-center justify-between px-4 pb-2 pt-3">
+              <h2 className="text-sm font-bold text-stone-500">
+                {selecting ? "タップで選択" : "履歴（タップで編集）"}
+              </h2>
+              {!selecting && (
+                <button
+                  onClick={() => setSelecting(true)}
+                  className="rounded-full bg-stone-100 px-3 py-1.5 text-xs font-semibold text-stone-600 active:bg-stone-200"
+                >
+                  ☑ 選択して編集
+                </button>
+              )}
+            </div>
             <ul>
-              {monthList.map((e) => (
-                <li key={e.id} className="flex items-center border-t border-stone-100">
-                  <button
-                    onClick={() => setEditing(e)}
-                    className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4 pr-2 text-left active:bg-stone-50"
+              {monthList.map((e) => {
+                const isSel = selecting && selected.has(e.id);
+                return (
+                  <li
+                    key={e.id}
+                    className={`flex items-center border-t border-stone-100 ${isSel ? "bg-emerald-50" : ""}`}
                   >
-                    <span className="text-2xl">{CATEGORY_STYLE[e.category].emoji}</span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate font-medium">{e.item}</span>
-                      <span className="flex items-center gap-1 whitespace-nowrap text-xs text-stone-400">
-                        {formatDay(e.date)} ・
-                        <span className="h-2 w-2 rounded-full" style={{ background: CATEGORY_STYLE[e.category].color }} />
-                        {e.category}
+                    <button
+                      onClick={() => (selecting ? toggleSelect(e.id) : setEditing(e))}
+                      className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4 pr-2 text-left active:bg-stone-50"
+                      aria-pressed={selecting ? isSel : undefined}
+                    >
+                      {selecting ? (
+                        <span
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border-2 text-sm font-bold ${
+                            isSel ? "border-emerald-500 bg-emerald-500 text-white" : "border-stone-300"
+                          }`}
+                        >
+                          {isSel ? "✓" : ""}
+                        </span>
+                      ) : (
+                        <span className="text-2xl">{CATEGORY_STYLE[e.category].emoji}</span>
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{e.item}</span>
+                        <span className="flex items-center gap-1 whitespace-nowrap text-xs text-stone-400">
+                          {formatDay(e.date)} ・
+                          <span className="h-2 w-2 rounded-full" style={{ background: CATEGORY_STYLE[e.category].color }} />
+                          {e.category}
+                        </span>
                       </span>
-                    </span>
-                    <span className="font-bold tabular-nums">{yen(e.amount)}</span>
-                  </button>
-                  <DeleteButton onConfirm={() => deleteExpense(e.id)} />
-                </li>
-              ))}
+                      <span className="font-bold tabular-nums">{yen(e.amount)}</span>
+                    </button>
+                    {!selecting && <DeleteButton onConfirm={() => deleteExpense(e.id)} />}
+                  </li>
+                );
+              })}
             </ul>
           </section>
         )}
       </main>
 
-      {/* 下部固定：登録結果（取消）＋音声入力（メイン）＋テキスト入力（予備） */}
+      {/* 下部固定：選択中はまとめて操作バー／通常は登録結果（取消）＋音声入力＋テキスト入力 */}
+      {selecting ? (
+        <BulkBar
+          count={selectedIds.length}
+          allSelected={allSelected}
+          onToggleAll={() => setSelected(allSelected ? new Set() : new Set(monthList.map((e) => e.id)))}
+          onCategory={(category) => bulkUpdate({ category })}
+          onDate={(date) => bulkUpdate({ date })}
+          onDelete={bulkDelete}
+          onDone={exitSelecting}
+        />
+      ) : (
       <div className="pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-stone-200 bg-white/95 backdrop-blur">
         <div className="mx-auto max-w-md px-4 pt-3">
           {/* 登録直後：親指ですぐ取消・修正できるように入力欄のすぐ上に出す */}
@@ -470,6 +545,8 @@ export default function KakeiboApp() {
           )}
         </div>
       </div>
+
+      )}
 
       {editing && (
         <EditSheet
