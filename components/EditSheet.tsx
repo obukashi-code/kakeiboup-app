@@ -16,6 +16,7 @@ export default function EditSheet({ expense, onSave, onDelete, onClose }: Props)
   const [item, setItem] = useState(expense.item);
   const [amount, setAmount] = useState(String(expense.amount));
   const [category, setCategory] = useState<Category>(expense.category);
+  const [armDelete, setArmDelete] = useState(false);
 
   useEffect(() => {
     const prev = document.body.style.overflow;
@@ -96,12 +97,12 @@ export default function EditSheet({ expense, onSave, onDelete, onClose }: Props)
         <div className="flex gap-3 pb-2">
           <button
             type="button"
-            onClick={() => {
-              if (confirm("この支出を削除しますか？")) onDelete(expense.id);
-            }}
-            className="rounded-2xl border border-red-200 px-5 py-4 font-bold text-red-600 active:bg-red-50"
+            onClick={() => (armDelete ? onDelete(expense.id) : setArmDelete(true))}
+            className={`rounded-2xl px-4 py-4 font-bold ${
+              armDelete ? "bg-red-500 text-white" : "border border-red-200 text-red-600 active:bg-red-50"
+            }`}
           >
-            削除
+            {armDelete ? "本当に削除" : "削除"}
           </button>
           <button
             type="button"

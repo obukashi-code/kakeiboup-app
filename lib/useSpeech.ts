@@ -21,8 +21,9 @@ type SpeechRecognitionLike = {
 
 export type SpeechStatus = "unsupported" | "idle" | "listening" | "denied";
 
-const SILENCE_MS = 1800; // 話し終わってからこの時間で自動確定
-const MAX_MS = 20000; // 1回の最大録音時間
+const SILENCE_MS = 1600; // 話し終わってからこの時間で1件として確定
+const RESTART_DELAY_MS = 250;
+const MAX_QUICK_RESTARTS = 4; // 短時間に何度も切れる場合は無限ループを避けて停止
 
 function getCtor(): (new () => SpeechRecognitionLike) | null {
   if (typeof window === "undefined") return null;
@@ -31,80 +32,93 @@ function getCtor(): (new () => SpeechRecognitionLike) | null {
 }
 
 /**
- * 音声認識フック。話し終わると onFinal(テキスト) を1回呼ぶ。
- * iOS Safari では continuous が不安定なため、1発話ごとに認識を開始する。
+ * 連続音声認識フック。
+ * 1回マイクをオンにすると、話す → 少し黙る → onSegment(テキスト) を繰り返し呼ぶ。
+ * 認識セッションをできるだけ使い回すので、マイク許可の確認が出る回数も最小限になる。
  */
-export function useSpeech(onFinal: (text: string) => void) {
+export function useSpeech(onSegment: (text: string) => void) {
   const [status, setStatus] = useState<SpeechStatus>("idle");
   const [transcript, setTranscript] = useState("");
+
   const recRef = useRef<SpeechRecognitionLike | null>(null);
-  const textRef = useRef("");
+  const wantRef = useRef(false); // ユーザーが「聞いていてほしい」状態か
+  const autoRef = useRef(false); // 自動開始による試行か
+  const fullRef = useRef(""); // セッション内の認識テキスト全体
+  const committedRef = useRef(""); // そのうち登録済み（または破棄済み）の部分
   const silenceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const maxTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onFinalRef = useRef(onFinal);
-  onFinalRef.current = onFinal;
+  const restartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quickEnds = useRef<number[]>([]);
+  const onSegmentRef = useRef(onSegment);
+  onSegmentRef.current = onSegment;
 
   useEffect(() => {
     if (!getCtor()) setStatus("unsupported");
   }, []);
 
-  const clearTimers = () => {
-    if (silenceTimer.current) clearTimeout(silenceTimer.current);
-    if (maxTimer.current) clearTimeout(maxTimer.current);
-    silenceTimer.current = maxTimer.current = null;
+  const pending = () => {
+    const full = fullRef.current;
+    const done = committedRef.current;
+    return (full.startsWith(done) ? full.slice(done.length) : full.slice(Math.min(done.length, full.length))).trim();
   };
 
-  const stop = useCallback(() => {
-    recRef.current?.stop();
-  }, []);
-
-  const cancel = useCallback(() => {
-    textRef.current = "";
+  /** 未確定の発話を1件として送る */
+  const flush = useCallback(() => {
+    if (silenceTimer.current) clearTimeout(silenceTimer.current);
+    silenceTimer.current = null;
+    const seg = pending();
+    committedRef.current = fullRef.current;
     setTranscript("");
-    recRef.current?.abort();
+    if (seg) onSegmentRef.current(seg);
   }, []);
 
-  const start = useCallback((opts?: { auto?: boolean }) => {
-    const auto = !!opts?.auto;
+  const openSession = useCallback(() => {
     const Ctor = getCtor();
     if (!Ctor || recRef.current) return;
 
     const rec = new Ctor();
     rec.lang = "ja-JP";
-    rec.continuous = false;
+    rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
-    textRef.current = "";
-    setTranscript("");
+    fullRef.current = "";
+    committedRef.current = "";
+    const startedAt = Date.now();
 
-    rec.onstart = () => {
-      setStatus("listening");
-      maxTimer.current = setTimeout(() => rec.stop(), MAX_MS);
-    };
+    rec.onstart = () => setStatus("listening");
     rec.onresult = (e) => {
-      let text = "";
-      for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
-      textRef.current = text;
-      setTranscript(text);
-      // 新しい言葉が来るたびに無音タイマーをリセット
+      let full = "";
+      for (let i = 0; i < e.results.length; i++) full += e.results[i][0].transcript;
+      fullRef.current = full;
+      setTranscript(pending());
       if (silenceTimer.current) clearTimeout(silenceTimer.current);
-      silenceTimer.current = setTimeout(() => rec.stop(), SILENCE_MS);
+      silenceTimer.current = setTimeout(flush, SILENCE_MS);
     };
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        wantRef.current = false;
         // 自動開始の失敗はタップ待ちに戻すだけ（iOSはタップ操作が必要なことがある）
-        setStatus(auto ? "idle" : "denied");
+        setStatus(autoRef.current ? "idle" : "denied");
       }
-      // no-speech / aborted などは onend で idle に戻る
     };
     rec.onend = () => {
-      clearTimers();
       recRef.current = null;
-      setStatus((s) => (s === "denied" ? s : "idle"));
-      const text = textRef.current.trim();
-      textRef.current = "";
-      setTranscript("");
-      if (text) onFinalRef.current(text);
+      flush(); // 切れる直前の発話も取りこぼさない
+      if (!wantRef.current || document.visibilityState !== "visible") {
+        setStatus((s) => (s === "denied" ? s : "idle"));
+        return;
+      }
+      // iOS は一定時間で認識が切れるので自動で再開する（短時間に切れ続ける場合は停止）
+      const now = Date.now();
+      if (now - startedAt < 3000) {
+        quickEnds.current = [...quickEnds.current.filter((t) => now - t < 15000), now];
+        if (quickEnds.current.length > MAX_QUICK_RESTARTS) {
+          wantRef.current = false;
+          quickEnds.current = [];
+          setStatus("idle");
+          return;
+        }
+      }
+      restartTimer.current = setTimeout(openSession, RESTART_DELAY_MS);
     };
 
     recRef.current = rec;
@@ -113,15 +127,61 @@ export function useSpeech(onFinal: (text: string) => void) {
     } catch {
       recRef.current = null;
     }
+  }, [flush]);
+
+  /** 聞き取り開始（連続モード） */
+  const start = useCallback(
+    (opts?: { auto?: boolean }) => {
+      autoRef.current = !!opts?.auto;
+      wantRef.current = true;
+      quickEnds.current = [];
+      openSession();
+    },
+    [openSession],
+  );
+
+  /** 聞き取り終了（話しかけ中の内容は登録する） */
+  const stop = useCallback(() => {
+    wantRef.current = false;
+    if (restartTimer.current) clearTimeout(restartTimer.current);
+    flush();
+    recRef.current?.stop();
+    if (!recRef.current) setStatus((s) => (s === "listening" ? "idle" : s));
+  }, [flush]);
+
+  /** いま話しかけ中の内容だけ捨てる（聞き取りは続ける） */
+  const discard = useCallback(() => {
+    if (silenceTimer.current) clearTimeout(silenceTimer.current);
+    committedRef.current = fullRef.current;
+    setTranscript("");
   }, []);
+
+  /** 完全停止（内容も捨てる） */
+  const abort = useCallback(() => {
+    wantRef.current = false;
+    if (restartTimer.current) clearTimeout(restartTimer.current);
+    discard();
+    recRef.current?.abort();
+  }, [discard]);
+
+  // アプリが裏に回ったら止め、戻ってきたら（聞き取り中だったなら）再開
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "visible" && wantRef.current && !recRef.current) openSession();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [openSession]);
 
   useEffect(
     () => () => {
-      clearTimers();
+      wantRef.current = false;
+      if (silenceTimer.current) clearTimeout(silenceTimer.current);
+      if (restartTimer.current) clearTimeout(restartTimer.current);
       recRef.current?.abort();
     },
     [],
   );
 
-  return { status, transcript, start, stop, cancel };
+  return { status, transcript, start, stop, discard, abort };
 }

@@ -54,24 +54,40 @@ export default function KakeiboApp() {
   const [month, setMonth] = useState(() => todayLocal().slice(0, 7));
   const [text, setText] = useState("");
   const [textMode, setTextMode] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
+  const sending = pendingCount > 0;
   const [error, setError] = useState("");
   const [justAdded, setJustAdded] = useState<Expense[]>([]);
   const [editing, setEditing] = useState<Expense | null>(null);
   const [csvOpen, setCsvOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
-  const expensesRef = useRef<Expense[]>([]);
-  expensesRef.current = expenses;
+  const errorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const addedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setExpenses(sortExpenses(loadExpenses()));
     setLoaded(true);
   }, []);
 
-  const commit = useCallback((next: Expense[]) => {
-    const sorted = sortExpenses(next);
-    setExpenses(sorted);
-    saveExpenses(sorted);
+  /** 最新の状態を元に更新して保存（連続登録で同時に返ってきても取りこぼさない） */
+  const mutate = useCallback((fn: (prev: Expense[]) => Expense[]) => {
+    setExpenses((prev) => {
+      const next = sortExpenses(fn(prev));
+      saveExpenses(next);
+      return next;
+    });
+  }, []);
+
+  const showError = useCallback((msg: string) => {
+    setError(msg);
+    if (errorTimer.current) clearTimeout(errorTimer.current);
+    errorTimer.current = setTimeout(() => setError(""), 6000);
+  }, []);
+
+  const showAdded = useCallback((added: Expense[]) => {
+    setJustAdded((list) => [...added, ...list].slice(0, 3));
+    if (addedTimer.current) clearTimeout(addedTimer.current);
+    addedTimer.current = setTimeout(() => setJustAdded([]), 30000);
   }, []);
 
   /** テキストをAIで解析して登録（音声・キーボード共通） */
@@ -79,8 +95,7 @@ export default function KakeiboApp() {
     async (raw: string) => {
       const t = raw.trim();
       if (!t) return false;
-      setSending(true);
-      setError("");
+      setPendingCount((n) => n + 1);
       try {
         const res = await fetch("/api/parse", {
           method: "POST",
@@ -100,22 +115,28 @@ export default function KakeiboApp() {
           memo: t,
           createdAt: now + i,
         }));
-        commit([...expensesRef.current, ...added]);
-        setJustAdded(added);
+        mutate((prev) => [...prev, ...added]);
+        showAdded(added);
+        setError("");
         setMonth(added[0].date.slice(0, 7));
         if (navigator.vibrate) navigator.vibrate(30);
         return true;
       } catch (e) {
-        setError(`${(e as Error).message}${t ? `（「${t}」）` : ""}`);
+        showError(`${(e as Error).message}（「${t}」）`);
         return false;
       } finally {
-        setSending(false);
+        setPendingCount((n) => n - 1);
       }
     },
-    [commit],
+    [mutate, showAdded, showError],
   );
 
   const speech = useSpeech((heard) => {
+    // 金額らしき言葉がない発話（周りの会話など）はAIに送らない＝無駄な料金を防ぐ
+    if (!/[0-9０-９]|円|千|万|百/.test(heard)) {
+      showError(`金額が聞き取れませんでした（「${heard}」）`);
+      return;
+    }
     void submit(heard);
   });
   const listening = speech.status === "listening";
@@ -136,9 +157,11 @@ export default function KakeiboApp() {
   }, [loaded, canSpeak]);
 
   // 編集・テキスト入力中は聞き取りを止める
+  const abortRef = useRef(speech.abort);
+  abortRef.current = speech.abort;
   useEffect(() => {
-    if ((editing || textMode) && listening) speech.cancel();
-  }, [editing, textMode, listening, speech]);
+    if (editing || textMode) abortRef.current();
+  }, [editing, textMode]);
 
   function onMicTap() {
     setError("");
@@ -150,21 +173,21 @@ export default function KakeiboApp() {
   }
 
   async function onTextSubmit() {
-    if (!text.trim() || sending) return;
-    if (await submit(text)) {
-      setText("");
-      inputRef.current?.blur();
-    }
+    if (!text.trim()) return;
+    const t = text;
+    setText("");
+    inputRef.current?.blur();
+    if (!(await submit(t))) setText(t);
   }
 
   function updateExpense(updated: Expense) {
-    commit(expenses.map((e) => (e.id === updated.id ? updated : e)));
+    mutate((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
     setJustAdded((list) => list.map((e) => (e.id === updated.id ? updated : e)));
     setEditing(null);
   }
 
   function deleteExpense(id: string) {
-    commit(expenses.filter((e) => e.id !== id));
+    mutate((prev) => prev.filter((e) => e.id !== id));
     setJustAdded((list) => list.filter((e) => e.id !== id));
     setEditing(null);
   }
@@ -237,46 +260,7 @@ export default function KakeiboApp() {
         </div>
       </header>
 
-      <main className="flex-1 space-y-4 px-4 pb-56 pt-4">
-        {/* 登録直後の確認カード */}
-        {justAdded.length > 0 && (
-          <section className="rounded-2xl border-2 border-emerald-400 bg-white p-4 shadow-sm">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-sm font-bold text-emerald-600">✅ 登録しました</h2>
-              <button onClick={() => setJustAdded([])} className="px-2 text-sm text-stone-400">
-                OK
-              </button>
-            </div>
-            <ul className="space-y-2">
-              {justAdded.map((e) => (
-                <li key={e.id} className="flex items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-semibold">{e.item}</div>
-                    <div className="flex items-center gap-1 text-xs text-stone-500">
-                      {formatDay(e.date)} ・
-                      <span className="h-2 w-2 rounded-full" style={{ background: CATEGORY_STYLE[e.category].color }} />
-                      {e.category}
-                    </div>
-                  </div>
-                  <div className="font-bold tabular-nums">{yen(e.amount)}</div>
-                  <button
-                    onClick={() => setEditing(e)}
-                    className="rounded-xl bg-stone-100 px-3 py-2 text-sm font-semibold active:bg-stone-200"
-                  >
-                    修正
-                  </button>
-                  <button
-                    onClick={() => deleteExpense(e.id)}
-                    className="rounded-xl bg-red-50 px-3 py-2 text-sm font-semibold text-red-600 active:bg-red-100"
-                  >
-                    取消
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-
+      <main className={`flex-1 space-y-4 px-4 pt-4 ${justAdded.length ? "pb-80" : "pb-56"}`}>
         {monthList.length === 0 ? (
           <section className="rounded-2xl bg-white px-4 py-10 text-center shadow-sm">
             <div className="mb-2 text-4xl">🎤</div>
@@ -317,18 +301,18 @@ export default function KakeiboApp() {
         {/* 履歴 */}
         {monthList.length > 0 && (
           <section className="rounded-2xl bg-white shadow-sm">
-            <h2 className="px-4 pb-2 pt-4 text-sm font-bold text-stone-500">履歴（タップで編集）</h2>
+            <h2 className="px-4 pb-2 pt-4 text-sm font-bold text-stone-500">履歴（タップで編集・🗑で削除）</h2>
             <ul>
               {monthList.map((e) => (
-                <li key={e.id}>
+                <li key={e.id} className="flex items-center border-t border-stone-100">
                   <button
                     onClick={() => setEditing(e)}
-                    className="flex w-full items-center gap-3 border-t border-stone-100 px-4 py-3 text-left active:bg-stone-50"
+                    className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4 pr-2 text-left active:bg-stone-50"
                   >
                     <span className="text-2xl">{CATEGORY_STYLE[e.category].emoji}</span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-medium">{e.item}</span>
-                      <span className="flex items-center gap-1 text-xs text-stone-400">
+                      <span className="flex items-center gap-1 whitespace-nowrap text-xs text-stone-400">
                         {formatDay(e.date)} ・
                         <span className="h-2 w-2 rounded-full" style={{ background: CATEGORY_STYLE[e.category].color }} />
                         {e.category}
@@ -336,6 +320,7 @@ export default function KakeiboApp() {
                     </span>
                     <span className="font-bold tabular-nums">{yen(e.amount)}</span>
                   </button>
+                  <DeleteButton onConfirm={() => deleteExpense(e.id)} />
                 </li>
               ))}
             </ul>
@@ -343,9 +328,39 @@ export default function KakeiboApp() {
         )}
       </main>
 
-      {/* 下部固定：音声入力（メイン）＋テキスト入力（予備） */}
+      {/* 下部固定：登録結果（取消）＋音声入力（メイン）＋テキスト入力（予備） */}
       <div className="pb-safe fixed inset-x-0 bottom-0 z-40 border-t border-stone-200 bg-white/95 backdrop-blur">
         <div className="mx-auto max-w-md px-4 pt-3">
+          {/* 登録直後：親指ですぐ取消・修正できるように入力欄のすぐ上に出す */}
+          {justAdded.length > 0 && (
+            <ul className="mb-2 space-y-1.5">
+              {justAdded.map((e) => (
+                <li
+                  key={e.id}
+                  className="flex items-center gap-2 rounded-2xl border border-emerald-300 bg-emerald-50 py-1.5 pl-3 pr-1.5"
+                >
+                  <span className="text-emerald-600">✓</span>
+                  <span className="min-w-0 flex-1 truncate text-sm">
+                    <span className="font-semibold">{e.item}</span>
+                    <span className="ml-1 text-xs text-stone-500">{e.category}</span>
+                  </span>
+                  <span className="text-sm font-bold tabular-nums">{yen(e.amount)}</span>
+                  <button
+                    onClick={() => setEditing(e)}
+                    className="rounded-xl bg-white px-3 py-2 text-xs font-semibold active:bg-stone-100"
+                  >
+                    修正
+                  </button>
+                  <button
+                    onClick={() => deleteExpense(e.id)}
+                    className="rounded-xl bg-red-500 px-3 py-2 text-xs font-bold text-white active:bg-red-600"
+                  >
+                    取消
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {error && <p className="mb-2 text-center text-sm text-red-600">⚠️ {error}</p>}
 
           {showText ? (
@@ -373,13 +388,12 @@ export default function KakeiboApp() {
                   onChange={(e) => setText(e.target.value)}
                   enterKeyHint="send"
                   placeholder="例: スーパーで野菜と鶏肉 1480円"
-                  disabled={sending}
                   autoFocus={canSpeak}
-                  className="min-w-0 flex-1 rounded-full border border-stone-300 bg-stone-50 px-5 py-3 outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
+                  className="min-w-0 flex-1 rounded-full border border-stone-300 bg-stone-50 px-5 py-3 outline-none focus:border-emerald-500 focus:bg-white"
                 />
                 <button
                   type="submit"
-                  disabled={sending || !text.trim()}
+                  disabled={!text.trim()}
                   className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-emerald-500 text-xl font-bold text-white active:bg-emerald-600 disabled:bg-stone-300"
                   aria-label="送信"
                 >
@@ -400,14 +414,14 @@ export default function KakeiboApp() {
             <div className="flex flex-col items-center">
               {/* 聞き取り中の文字・状態 */}
               <div className="mb-2 flex min-h-10 w-full items-center justify-center px-2 text-center">
-                {sending ? (
-                  <span className="text-sm text-stone-500">AIが解析中…</span>
+                {listening && speech.transcript ? (
+                  <span className="text-base font-medium">「{speech.transcript}」</span>
+                ) : sending ? (
+                  <span className="text-sm text-stone-500">
+                    AIが解析中…{pendingCount > 1 ? `（${pendingCount}件）` : ""}
+                  </span>
                 ) : listening ? (
-                  speech.transcript ? (
-                    <span className="text-base font-medium">「{speech.transcript}」</span>
-                  ) : (
-                    <span className="text-sm text-emerald-600">聞いています… 例「スーパーで1480円」</span>
-                  )
+                  <span className="text-sm text-emerald-600">聞いています… 続けて何件でもどうぞ</span>
                 ) : speech.status === "denied" ? (
                   <span className="text-xs text-red-600">
                     マイクが許可されていません。iPhoneの設定で許可するか、⌨️で入力してください
@@ -430,31 +444,28 @@ export default function KakeiboApp() {
                 <button
                   type="button"
                   onClick={onMicTap}
-                  disabled={sending}
-                  className={`relative flex h-20 w-20 items-center justify-center rounded-full text-white shadow-lg transition-colors disabled:bg-stone-300 ${
+                  className={`relative flex h-20 w-20 items-center justify-center rounded-full text-white shadow-lg transition-colors ${
                     listening ? "bg-red-500" : "bg-emerald-500 active:bg-emerald-600"
                   }`}
-                  aria-label={listening ? "聞き取りを終了して登録" : "話して登録"}
+                  aria-label={listening ? "聞き取りを止める" : "話して登録"}
                 >
                   {listening && <span className="absolute inset-0 animate-ping rounded-full bg-red-400 opacity-40" />}
-                  {sending ? (
-                    <span className="h-7 w-7 animate-spin rounded-full border-[3px] border-white border-t-transparent" />
-                  ) : (
-                    <MicIcon className="relative h-9 w-9" />
-                  )}
+                  <MicIcon className="relative h-9 w-9" />
                 </button>
 
-                {listening && (
+                {listening && speech.transcript && (
                   <button
                     type="button"
-                    onClick={speech.cancel}
+                    onClick={speech.discard}
                     className="absolute right-2 h-12 rounded-full bg-stone-100 px-3 text-xs font-semibold text-stone-600 active:bg-stone-200"
                   >
-                    やめる
+                    言い直す
                   </button>
                 )}
               </div>
-              <p className="mt-1.5 text-[11px] text-stone-400">話し終わると自動で登録されます</p>
+              <p className="mt-1.5 text-[11px] text-stone-400">
+                {listening ? "少し黙ると1件ずつ登録・マイクをタップで停止" : "話し終わると自動で登録されます"}
+              </p>
             </div>
           )}
         </div>
@@ -510,5 +521,27 @@ function CsvMenu({
         </div>
       )}
     </div>
+  );
+}
+
+/** 2回タップで削除（誤操作防止。ダイアログを使わないのでホーム画面アプリでも確実に動く） */
+function DeleteButton({ onConfirm }: { onConfirm: () => void }) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = setTimeout(() => setArmed(false), 3000);
+    return () => clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      onClick={() => (armed ? onConfirm() : setArmed(true))}
+      className={`mr-2 shrink-0 rounded-xl px-3 py-2.5 text-sm font-semibold ${
+        armed ? "bg-red-500 text-white" : "text-stone-400 active:bg-stone-100"
+      }`}
+      aria-label={armed ? "もう一度タップで削除" : "削除"}
+    >
+      {armed ? "削除する" : "🗑"}
+    </button>
   );
 }
